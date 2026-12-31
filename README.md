@@ -345,7 +345,9 @@ UPDATE SET x = x + 10, y = y - 5 WHERE layer = 3
   numbers and strings sort in that order for ascending queries. Missing,
   non-scalar and NaN values always sort last. `LIMIT` applies after ordering.
   `rows()` borrows the stored values, including images and arrays. Missing
-  projected values appear as `None` in `row.fields()`. Use `into_ids()` to
+  projected values appear as `None` in `row.fields()`. Use `row.to_collection()`
+  for an independent record with the same keys as an indexed projection.
+  It omits missing fields and keeps each requested path once. Use `into_ids()` to
   release the dump borrow before editing. A record's ID is separate from
   any field named `id`.
 - To reuse a query, call `Select::parse(text)?` and then `query.run(&drawing, 0)`

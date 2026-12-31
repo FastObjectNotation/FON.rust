@@ -36,6 +36,25 @@ impl Seek for Measured {
 
 
 #[test]
+fn owned_dump_projections_match_indexed_rows_and_round_trip() {
+    let opts: DeserializeOptions = DeserializeOptions::default();
+    let data: &[u8] = b"x=i:1,meta=o:{z=i:4}\nx=i:2";
+    let dump: FonDump = deserialize_dump_from_bytes(data, 1, &opts).unwrap();
+    let mut file: IndexedFile<Cursor<&[u8]>> = IndexedFile::from_reader(Cursor::new(data), &[], &opts).unwrap();
+    for sql in ["SELECT x, meta.z, x, missing, meta.z", "SELECT *", "SELECT meta, meta.z"] {
+        let selection: Selection<'_> = dump.select(sql, 1).unwrap();
+        let owned: Vec<(u64, FonCollection)> = selection.rows()
+            .map(|row| (row.id, row.to_collection())).collect();
+        assert_eq!(owned, file.select(sql, 1).unwrap());
+        for (id, row) in owned {
+            let encoded: String = fon::serialize_to_string(&row);
+            assert_eq!(row, fon::deserialize_line(encoded.as_bytes(), &opts).unwrap(), "row {id}");
+        }
+    }
+}
+
+
+#[test]
 fn one_of_fifty_canvases_reads_only_matching_byte_ranges_after_indexing() {
     let opts: DeserializeOptions = DeserializeOptions::default();
     let mut source: String = String::new();

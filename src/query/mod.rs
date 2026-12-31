@@ -149,6 +149,24 @@ impl<'a> Row<'a> {
     }
 
 
+    /// Make an independent record with the same projection as an indexed read.
+    /// Missing fields are omitted and repeated paths produce a single key.
+    pub fn to_collection(&self) -> FonCollection {
+        if self.columns.is_empty() {
+            return self.record.clone();
+        }
+        let mut output: FonCollection = FonCollection::with_capacity(self.columns.len().min(self.record.len()));
+        for (path, field) in self.fields() {
+            if let Some(value) = field {
+                if output.get(path).is_none() {
+                    output.add(path, value.clone());
+                }
+            }
+        }
+        output
+    }
+
+
     /// Fields follow the SELECT list, or the original field order for SELECT *.
     pub fn fields(&self) -> impl Iterator<Item = (&'a str, Option<&'a FonValue>)> {
         let record: &FonCollection = self.record;
