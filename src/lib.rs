@@ -3,6 +3,11 @@
 //! Each line is one record: a comma-separated list of `key=type:value` pairs. This crate
 //! provides types, serialization, and deserialization for the FON wire format.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/FastObjectNotation/.github/main/profile/icon.png",
+    html_favicon_url = "https://raw.githubusercontent.com/FastObjectNotation/.github/main/profile/icon.png"
+)]
+
 pub mod deserialize;
 pub mod error;
 pub mod query;
