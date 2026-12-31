@@ -13,7 +13,7 @@ mod pool;
 
 
 pub use deserialize::{
-    deserialize_dump_from_bytes, deserialize_from_file, deserialize_line, DeserializeOptions,
+    deserialize_dump_from_bytes, deserialize_from_file, deserialize_line, DeserializeOptions, IndexedFile,
     MAX_NESTING_DEPTH,
 };
 pub use error::FonError;

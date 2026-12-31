@@ -32,26 +32,35 @@ pub(super) fn parse_collection_body<'a>(
     depth: i32,
     opts: &DeserializeOptions,
     interner: &mut KeyInterner<'a>,
+    previous: Option<&FonCollection>
 ) -> Result<FonCollection, FonError> {
-    let mut collection = FonCollection::new();
+    // Consecutive shapes often have the same schema. The matching prefix is
+    // already unique and validated. After any mismatch, use normal interning
+    // and duplicate checks for the entire rest of this record.
+    let mut schema = previous.map(FonCollection::iter);
+    let capacity: usize = previous.map_or(0, |row| row.len().min(WIDE_RECORD).min(line.len() / 4));
+    let mut collection: FonCollection = FonCollection::with_capacity(capacity);
     let mut seen: Option<HashSet<usize>> = None;
     let mut pos = 0;
 
     while pos < line.len() {
-        let eq_pos = match find_byte(&line[pos..], b'=') {
-            Some(p) => pos + p,
-            None => {
-                return Err(FonError::Parse(
-                    "Invalid format: expected key=type:value".into(),
-                ));
+        let rest: &[u8] = &line[pos..];
+        let expected: Option<(&Arc<str>, &FonValue)> = schema.as_mut().and_then(Iterator::next);
+        let key: Arc<str> = if let Some((key, _)) = expected.filter(|(key, _)| {
+            rest.get(key.len()) == Some(&b'=') && rest.starts_with(key.as_bytes())
+        }) {
+            Arc::clone(key)
+        } else {
+            schema = None;
+            let end: usize = find_byte(rest, b'=')
+                .ok_or_else(|| FonError::Parse("Invalid format: expected key=type:value".into()))?;
+            let key: Arc<str> = interner.intern(as_str(&rest[..end]))?;
+            if is_repeated(&collection, &mut seen, &key) {
+                return Err(FonError::Parse(format!("Duplicate key '{key}'")));
             }
+            key
         };
-
-        let key: Arc<str> = interner.intern(as_str(&line[pos..eq_pos]))?;
-        if is_repeated(&collection, &mut seen, &key) {
-            return Err(FonError::Parse(format!("Duplicate key '{key}'")));
-        }
-        pos = eq_pos + 1;
+        pos += key.len() + 1;
 
         if pos + 1 >= line.len() || line[pos + 1] != b':' {
             return Err(FonError::Parse(
@@ -188,7 +197,7 @@ fn parse_object<'a>(
     let close = find_closing_brace(data)?;
     let body = &data[1..close];
 
-    let collection = parse_collection_body(body, depth, opts, interner)?;
+    let collection = parse_collection_body(body, depth, opts, interner, None)?;
 
     Ok((Box::new(collection), close + 1))
 }

@@ -103,6 +103,13 @@ impl FonCollection {
     }
 
 
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(capacity),
+        }
+    }
+
+
     /// Append a field without any check: the key is not validated and may repeat one
     /// that is already present. `get`, `set` and `remove_field` then act on the first
     /// match only, and the record no longer parses back, because the parser rejects

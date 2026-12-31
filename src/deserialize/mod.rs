@@ -1,12 +1,10 @@
 //! Deserialization entry points and parallel chunk orchestration.
 //!
-//! The file is split by responsibility: this module holds the public API plus
-//! the newline-aligned chunking and the per-chunk key interner; [`record`] does
-//! the recursive descent for one record; [`scalar`] parses leaf values; [`scan`]
-//! holds the byte-level delimiter/bracket scanners.
+//! Use [`deserialize_from_file`] for a full editable dump, [`IndexedFile`] for
+//! on-demand reads, or [`deserialize_dump_from_bytes`] for a buffer in memory.
+//! All three assign record IDs by line number starting at zero.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,10 +15,13 @@ use crate::error::FonError;
 use crate::pool;
 use crate::types::{validate_key, FonCollection, FonDump};
 
+mod file;
+mod index;
 mod record;
 mod scalar;
 mod scan;
 
+pub use index::IndexedFile;
 use record::parse_collection_body;
 
 
@@ -64,9 +65,7 @@ pub fn deserialize_from_file(
     max_threads: i32,
     opts: &DeserializeOptions,
 ) -> Result<FonDump, FonError> {
-    let content = fs::read(path)
-        .map_err(|e| FonError::Io(format!("Failed to read '{}': {}", path.display(), e)))?;
-    deserialize_dump_from_bytes(&content, max_threads, opts)
+    file::read_dump(path, max_threads, opts)
 }
 
 
@@ -83,51 +82,61 @@ pub fn deserialize_dump_from_bytes(
         return Ok(FonDump::new());
     }
 
-    // Split into newline-aligned byte ranges and parse them in parallel — no
-    // single-threaded whole-file line scan. Aim for ~1 MB chunks: small enough
-    // to stay cache-resident and to give Rayon plenty of work items to balance
-    // uneven records across cores, but never fewer than the thread count.
-    const TARGET_CHUNK: usize = 1 << 20;
-    type Parsed = (Vec<(usize, usize)>, Vec<Result<Vec<FonCollection>, ChunkError>>);
-    let (bounds, parts): Parsed = pool::run(max_threads, || {
-        let workers = rayon::current_num_threads().max(1);
-        let chunk_count = (content.len() / TARGET_CHUNK).max(workers);
-        let bounds = chunk_bounds(content, chunk_count);
-        let parts = bounds
-            .par_iter()
-            .map(|&(start, end)| parse_chunk(&content[start..end], opts))
-            .collect();
-        (bounds, parts)
-    });
+    let mut records: Vec<FonCollection> = Vec::new();
+    pool::run(max_threads, || parse_batch(content, opts, &mut records))?;
+    Ok(FonDump::from_records(records))
+}
+
+
+const TARGET_CHUNK: usize = 1 << 20;
+
+
+fn parse_batch(
+    content: &[u8],
+    opts: &DeserializeOptions,
+    records: &mut Vec<FonCollection>
+) -> Result<(), FonError> {
+    let count: usize = (content.len() / TARGET_CHUNK).max(rayon::current_num_threads());
+    let bounds: Vec<(usize, usize)> = chunk_bounds(content, count);
+    let parts: Vec<Result<Vec<FonCollection>, ChunkError>> = bounds
+        .par_iter()
+        .map(|&(start, end)| parse_chunk(&content[start..end], opts))
+        .collect();
 
     // Chunks are in file order, so the first failed chunk holds the first bad line.
+    let previous: usize = records.len();
     let total: usize = parts.iter().map(|part| part.as_ref().map_or(0, Vec::len)).sum();
-    let mut records: Vec<FonCollection> = Vec::with_capacity(total);
+    records.reserve(total);
     for (part, &(start, _)) in parts.into_iter().zip(&bounds) {
         match part {
             Ok(list) => records.extend(list),
             Err(failure) => {
-                let line: usize = line_number(content, start + failure.offset);
+                let line: usize = previous + line_number(content, start + failure.offset);
                 return Err(at_line(failure.error, line));
             }
         }
     }
-    Ok(FonDump::from_records(records))
+    Ok(())
 }
 
 
 /// Parse one record. One trailing line terminator and a leading UTF-8 byte order mark
 /// are ignored; any other line break is an error, because a record is a single line.
 pub fn deserialize_line(line: &[u8], opts: &DeserializeOptions) -> Result<FonCollection, FonError> {
+    parse_line(strip_bom(line), opts)
+}
+
+
+fn parse_line(line: &[u8], opts: &DeserializeOptions) -> Result<FonCollection, FonError> {
     std::str::from_utf8(line).map_err(|_| FonError::Parse("Invalid UTF-8 in input".into()))?;
-    let line: &[u8] = strip_line_end(strip_bom(line));
+    let line: &[u8] = strip_line_end(line);
     if memchr2(b'\n', b'\r', line).is_some() {
         return Err(FonError::Parse(
             "A single record must not contain a line break".into(),
         ));
     }
     let mut interner = KeyInterner::new();
-    parse_collection_body(line, 0, opts, &mut interner)
+    parse_collection_body(line, 0, opts, &mut interner, None)
 }
 
 
@@ -157,6 +166,11 @@ fn chunk_bounds(content: &[u8], n: usize) -> Vec<(usize, usize)> {
     points.push(0usize);
     for i in 1..n {
         let approx = ((len as u128 * i as u128) / n as u128) as usize;
+        // A previous cut may already have scanned to the end of a multi-MiB asset.
+        let previous: usize = *points.last().unwrap();
+        if approx < previous {
+            continue;
+        }
         let next = match memchr2(b'\n', b'\r', &content[approx..]) {
             Some(rel) => {
                 let at = approx + rel;
@@ -168,9 +182,13 @@ fn chunk_bounds(content: &[u8], n: usize) -> Vec<(usize, usize)> {
             }
             None => len,
         };
-        if *points.last().unwrap() < next {
-            points.push(next);
+        // Let another worker parse the short records preceding a very long line.
+        if next - approx > TARGET_CHUNK {
+            if let Some(end) = memrchr2(b'\n', b'\r', &content[previous..approx]) {
+                points.push(previous + end + 1);
+            }
         }
+        points.push(next);
     }
     if *points.last().unwrap() != len {
         points.push(len);
@@ -220,7 +238,7 @@ fn parse_chunk(chunk: &[u8], opts: &DeserializeOptions) -> Result<Vec<FonCollect
             }
             None => (limit, limit),
         };
-        let coll = parse_collection_body(&chunk[start..line_end], 0, opts, &mut interner)
+        let coll = parse_collection_body(&chunk[start..line_end], 0, opts, &mut interner, out.last())
             .map_err(|error| ChunkError { offset: start, error })?;
         out.push(coll);
         start = next;
@@ -321,4 +339,20 @@ impl<'a> KeyInterner<'a> {
 #[inline]
 fn as_str(bytes: &[u8]) -> &str {
     unsafe { std::str::from_utf8_unchecked(bytes) }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::chunk_bounds;
+
+
+    #[test]
+    fn a_long_asset_gets_its_own_range_instead_of_swallowing_neighbor_records() {
+        let mut bytes: Vec<u8> = b"id=i:1\nasset=r:\"".to_vec();
+        bytes.resize(4 << 20, b'x');
+        bytes.extend_from_slice(b"\"\r\nid=i:2");
+        let end: usize = (4 << 20) + 3;
+        assert_eq!(chunk_bounds(&bytes, 16), vec![(0, 7), (7, end), (end, bytes.len())]);
+    }
 }
