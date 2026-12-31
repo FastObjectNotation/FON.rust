@@ -15,6 +15,8 @@ typed and can nest.
 - **Parallel** dump serialization and deserialization via [Rayon](https://crates.io/crates/rayon).
 - **Byte-oriented parsing** — reads straight from `&[u8]`, tolerates a UTF-8 BOM.
 - **Editable in memory** — add, replace and remove records and fields, then save.
+- **Indexed file access** — scan line offsets once and load individual records on demand.
+- **Single-dump queries** — select fields, filter shapes and edit matching records.
 - **Z85 encoding** for raw blobs (5 ASCII characters per 4 bytes).
 
 ## Format
@@ -215,6 +217,99 @@ r.add("n", FonValue::Int(30));
 dump.replace(3, r).unwrap();                    // errors if id 3 had no record
 ```
 
+### Opening large drawings
+
+`deserialize_from_file` returns the complete, editable dump. For large files it
+overlaps reading with parallel parsing in the same worker budget. It keeps two
+input buffers of about 8 MiB each, growing them for long records. The resulting
+records still occupy memory. Leave `unpack_raw` off to defer Z85 decoding.
+
+Use `IndexedFile` for a read-only preview or direct access to selected records.
+
+```rust
+use std::path::Path;
+
+use fon::{DeserializeOptions, FonCollection, IndexedFile};
+
+
+let mut canvas: IndexedFile = IndexedFile::open(Path::new("canvas.fon"), &DeserializeOptions::default())?;
+let first: Option<FonCollection> = canvas.get(0)?;
+```
+
+Opening the index scans the file once and keeps one `u64` byte offset per record
+plus an end marker. The offset table stays in memory. There is no sidecar file.
+`get` reads and validates the requested line, including any embedded assets, and
+returns an independent record. An absent ID returns `Ok(None)`. Errors in other
+rows are deferred until those rows are read. Keep the file unchanged while it is
+open and reopen the index after a save, checkout or merge.
+
+### Single-dump queries
+
+```rust
+use fon::{deserialize_dump_from_bytes, DeserializeOptions, FonDump, FonValue, Selection};
+
+
+let text: &[u8] = b"kind=s:\"path\",width=f:20,visible=b:1\nkind=s:\"guide\",visible=b:0\n";
+let mut drawing: FonDump = deserialize_dump_from_bytes(text, 0, &DeserializeOptions::default())?;
+let paths: Selection<'_> = drawing.select(
+    "SELECT width WHERE kind = 'path' AND visible = true LIMIT 100",
+    0
+)?;
+assert_eq!(paths.ids(), &[0]);
+assert_eq!(paths.rows().next().unwrap().get("width"), Some(&FonValue::Float(20.0)));
+
+drawing.execute("UPDATE SET width = width * 1.5 WHERE kind = 'path'", 0)?;
+drawing.execute("DELETE WHERE kind = 'guide' AND visible = false", 0)?;
+```
+
+```text
+SELECT * | field [, field ...] [FROM dump] [WHERE condition] [LIMIT n]
+UPDATE [dump] SET field = literal WHERE condition [LIMIT n]
+UPDATE [dump] SET field = field (+ | - | * | /) number WHERE condition [LIMIT n]
+DELETE [FROM dump] WHERE condition [LIMIT n]
+```
+
+- Keywords ignore case. Field names are case-sensitive and use letters, digits
+  and underscores, starting with a letter or underscore. Use paths like
+  `bounds.x` in projections and filters. A trailing semicolon is optional.
+- Compare a field with a literal using `=`, `!=`, `<>`, `<`, `<=`, `>` or `>=`.
+  `AND` binds before `OR`. Parentheses can nest up to 32 levels.
+- Literals include integers, finite decimal or exponential numbers, `true`,
+  `false`, single-quoted strings with doubled quotes (`'Bob''s path'`) and
+  double-quoted FON strings. Numeric widths can differ. Integer comparisons
+  preserve all 64 bits. Missing fields, incompatible types, NaN and non-scalar
+  fields never satisfy a comparison, including `!=`.
+- Matches follow ascending record ID. `LIMIT` applies after filtering.
+  `rows()` borrows the stored values, including images and arrays. Missing
+  projected values appear as `None` in `row.fields()`. Use `into_ids()` to
+  release the dump borrow before editing. A record's ID is separate from
+  any field named `id`.
+- To reuse a query, call `Select::parse(text)?` and then `query.run(&drawing, 0)`.
+  `query.matches(&record)` evaluates just the predicate on one record, including
+  records loaded with `IndexedFile`. Large, unrestricted scans run in parallel.
+  A positive second argument limits worker threads.
+- Edits require `WHERE` and return the matched count. Each update targets one
+  existing top-level scalar and keeps its type. Integer arithmetic requires
+  integer operands and divides toward zero. A missing target, incompatible type,
+  overflow, non-finite result or division by zero aborts the whole edit.
+  Call `serialize_to_file` separately to save.
+
+### Git and drawings
+
+Keep independently editable shapes and assets on separate lines. Store stable
+object IDs in fields, since line numbers can change after a merge. Use
+`RawData` for binary images and avoid NUL bytes in keys. Add this rule to
+the drawing repository's `.gitattributes` to request text diffs, LF endings
+and Git's normal line-based merge driver.
+
+```gitattributes
+*.fon text eol=lf diff merge=text
+```
+
+Changes to the same line can conflict. Even a one-pixel image change can
+replace a long Z85 line. Keep each shared asset in its own record and
+reference it from shapes by a stable field.
+
 ### Binary data and parse options
 
 ```rust
@@ -276,6 +371,8 @@ Dump (`FonDump`):
 | `get_mut(id) -> Option<&mut FonCollection>` | Edit a record in place. |
 | `remove(id) -> bool` | Remove one record. |
 | `remove_many(&[u64]) -> usize` | Remove several records; returns how many existed. |
+| `select(text, threads)` | Return the IDs and borrowed columns of matching records. |
+| `execute(text, threads)` | Update or remove matches, returning the affected count. |
 | `len()`, `is_empty()` | Number of records. |
 | `iter()` | `(u64, &FonCollection)` pairs; order is not guaranteed. |
 
@@ -306,3 +403,9 @@ cargo build --release
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+For warm-cache measurements, run `cargo run --release --example canvas -- 128 5`
+for vector and mixed files, or append `layers` after the arguments to interleave
+shapes and image records. The two numbers set the approximate size in MiB and
+sample count. The benchmark reports median full open, index plus first record,
+and in-memory selection times separately.
