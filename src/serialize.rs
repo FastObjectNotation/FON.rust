@@ -130,16 +130,14 @@ fn serialize_value(out: &mut String, value: &FonValue) {
         FonValue::Bool(v) => out.push(if *v { '1' } else { '0' }),
         FonValue::String(s) => serialize_string(out, s),
         FonValue::Raw(raw) => {
-            // Raw is logically lazy-encoded: emit the encoded form if already
-            // packed, otherwise pack a copy (we only borrow `raw` here). Packed text
-            // came from the caller or from the input and was never checked, so it is
-            // written like any string: whatever it holds, the line stays parseable.
+            // Packed text can be unchecked caller input and needs normal escaping.
+            // Fresh Z85 can be emitted directly without copying the source image.
             if raw.is_packed() {
                 serialize_string(out, raw.encoded());
             } else {
-                let mut tmp = crate::raw_data::RawData::from_bytes(raw.data().to_vec());
-                tmp.pack();
-                serialize_string(out, tmp.encoded());
+                out.push('"');
+                crate::raw_data::write_z85(raw.data(), out);
+                out.push('"');
             }
         }
         FonValue::Object(child) => {

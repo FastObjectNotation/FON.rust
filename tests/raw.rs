@@ -73,11 +73,12 @@ fn malformed_input_is_an_error_not_a_panic() {
 #[test]
 fn raw_values_survive_a_serialize_round_trip() {
     let opts: DeserializeOptions = DeserializeOptions { unpack_raw: true, ..DeserializeOptions::default() };
-    for len in [1usize, 2, 3, 4, 5, 8, 4096] {
+    for len in [1usize, 2, 3, 4, 5, 8, 4096, 65535, 65536, 65537, 131075] {
         let data: Vec<u8> = sample(len);
         let mut c: FonCollection = FonCollection::new();
         c.add("blob", FonValue::Raw(Box::new(RawData::from_bytes(data.clone()))));
         let line: String = serialize_to_string(&c);
+        assert_eq!(line, format!("blob=r:\"{}\"", pack(&data)));
         let back: FonCollection = deserialize_line(line.as_bytes(), &opts).unwrap();
         match back.get("blob") {
             Some(FonValue::Raw(raw)) => assert_eq!(raw.data(), data.as_slice(), "length {len}"),

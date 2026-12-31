@@ -76,67 +76,8 @@ impl RawData {
             return self;
         }
 
-        let input_len = self.data.len();
-        let padding = (4 - (input_len % 4)) % 4;
-        let padded_len = input_len + padding;
-        let mut output_len = (padded_len / 4) * 5;
-
-        if padding > 0 {
-            output_len += 1;
-        }
-
-        let mut out = vec![0u8; output_len];
-        let mut write_pos = 0;
-
-        let full_blocks = input_len / 4;
-        for i in 0..full_blocks {
-            let offset = i * 4;
-            let mut value: u32 = (u32::from(self.data[offset]) << 24)
-                | (u32::from(self.data[offset + 1]) << 16)
-                | (u32::from(self.data[offset + 2]) << 8)
-                | u32::from(self.data[offset + 3]);
-
-            out[write_pos + 4] = Z85_ENCODE[(value % 85) as usize];
-            value /= 85;
-            out[write_pos + 3] = Z85_ENCODE[(value % 85) as usize];
-            value /= 85;
-            out[write_pos + 2] = Z85_ENCODE[(value % 85) as usize];
-            value /= 85;
-            out[write_pos + 1] = Z85_ENCODE[(value % 85) as usize];
-            value /= 85;
-            out[write_pos] = Z85_ENCODE[value as usize];
-            write_pos += 5;
-        }
-
-        let remaining = input_len % 4;
-        if remaining > 0 {
-            let mut value: u32 = 0;
-            let offset = full_blocks * 4;
-
-            for i in 0..remaining {
-                value = (value << 8) | u32::from(self.data[offset + i]);
-            }
-            for _ in remaining..4 {
-                value <<= 8;
-            }
-
-            out[write_pos + 4] = Z85_ENCODE[(value % 85) as usize];
-            value /= 85;
-            out[write_pos + 3] = Z85_ENCODE[(value % 85) as usize];
-            value /= 85;
-            out[write_pos + 2] = Z85_ENCODE[(value % 85) as usize];
-            value /= 85;
-            out[write_pos + 1] = Z85_ENCODE[(value % 85) as usize];
-            value /= 85;
-            out[write_pos] = Z85_ENCODE[value as usize];
-            write_pos += 5;
-
-            out[write_pos] = b'0' + padding as u8;
-        }
-
-        // All bytes in `out` are members of Z85_ENCODE, which is pure ASCII.
-        self.encoded = String::from_utf8(out).expect("Z85 alphabet is ASCII");
-        self.data.clear();
+        write_z85(&self.data, &mut self.encoded);
+        self.data = Vec::new();
         self
     }
 
@@ -203,7 +144,63 @@ impl RawData {
         }
 
         self.data = out;
-        self.encoded.clear();
+        self.encoded = String::new();
         Ok(self)
+    }
+}
+
+
+// Encode directly into the destination string. A fixed-size group of complete
+// words keeps temporary memory independent of the image size. Only the final
+// word can need padding. The Z85 alphabet never needs FON string escapes.
+pub(crate) fn write_z85(data: &[u8], out: &mut String) {
+    const BLOCK: usize = 64 * 1024;
+    let padding: usize = (4 - data.len() % 4) % 4;
+    out.reserve(data.len().div_ceil(4) * 5 + usize::from(padding > 0));
+    let mut buffer: Vec<u8> = vec![0; data.len().min(BLOCK).div_ceil(4) * 5];
+    for block in data.chunks(BLOCK) {
+        let mut words: std::slice::ChunksExact<'_, u8> = block.chunks_exact(4);
+        let mut offset: usize = 0;
+        for word in &mut words {
+            let value: u32 = u32::from_be_bytes(word.try_into().unwrap());
+            encode_word(value, &mut buffer[offset..offset + 5]);
+            offset += 5;
+        }
+        let tail: &[u8] = words.remainder();
+        if !tail.is_empty() {
+            let mut word: [u8; 4] = [0; 4];
+            word[..tail.len()].copy_from_slice(tail);
+            encode_word(u32::from_be_bytes(word), &mut buffer[offset..offset + 5]);
+            offset += 5;
+        }
+        out.push_str(std::str::from_utf8(&buffer[..offset]).expect("Z85 alphabet is ASCII"));
+    }
+    if padding > 0 {
+        out.push(char::from(b'0' + padding as u8));
+    }
+}
+
+
+fn encode_word(mut value: u32, digits: &mut [u8]) {
+    for digit in digits.iter_mut().rev() {
+        *digit = Z85_ENCODE[(value % 85) as usize];
+        value /= 85;
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::RawData;
+
+
+    #[test]
+    fn a_converted_asset_releases_its_previous_buffer() {
+        let mut asset: RawData = RawData::from_bytes(vec![7; 1 << 20]);
+        asset.pack();
+        assert_eq!(asset.data.capacity(), 0);
+        asset.unpack().unwrap();
+        assert_eq!(asset.encoded.capacity(), 0);
+        assert!(asset.data().iter().all(|byte| *byte == 7));
     }
 }
