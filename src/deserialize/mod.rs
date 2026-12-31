@@ -17,11 +17,13 @@ use crate::types::{validate_key, FonCollection, FonDump};
 
 mod file;
 mod index;
+mod project;
 mod record;
 mod scalar;
 mod scan;
 
-pub use index::IndexedFile;
+pub use index::{IndexedFile, RecordIndex};
+pub(crate) use project::{Fields, ReadMode};
 use record::parse_collection_body;
 
 
@@ -83,7 +85,7 @@ pub fn deserialize_dump_from_bytes(
     }
 
     let mut records: Vec<FonCollection> = Vec::new();
-    pool::run(max_threads, || parse_batch(content, opts, &mut records))?;
+    pool::run(max_threads, || parse_batch(content, opts, &mut records, 0))?;
     Ok(FonDump::from_records(records))
 }
 
@@ -91,10 +93,11 @@ pub fn deserialize_dump_from_bytes(
 const TARGET_CHUNK: usize = 1 << 20;
 
 
-fn parse_batch(
+pub(crate) fn parse_batch(
     content: &[u8],
     opts: &DeserializeOptions,
-    records: &mut Vec<FonCollection>
+    records: &mut Vec<FonCollection>,
+    first_id: usize
 ) -> Result<(), FonError> {
     let count: usize = (content.len() / TARGET_CHUNK).max(rayon::current_num_threads());
     let bounds: Vec<(usize, usize)> = chunk_bounds(content, count);
@@ -104,14 +107,13 @@ fn parse_batch(
         .collect();
 
     // Chunks are in file order, so the first failed chunk holds the first bad line.
-    let previous: usize = records.len();
     let total: usize = parts.iter().map(|part| part.as_ref().map_or(0, Vec::len)).sum();
     records.reserve(total);
     for (part, &(start, _)) in parts.into_iter().zip(&bounds) {
         match part {
             Ok(list) => records.extend(list),
             Err(failure) => {
-                let line: usize = previous + line_number(content, start + failure.offset);
+                let line: usize = first_id + line_number(content, start + failure.offset);
                 return Err(at_line(failure.error, line));
             }
         }
@@ -127,7 +129,7 @@ pub fn deserialize_line(line: &[u8], opts: &DeserializeOptions) -> Result<FonCol
 }
 
 
-fn parse_line(line: &[u8], opts: &DeserializeOptions) -> Result<FonCollection, FonError> {
+pub(crate) fn parse_line(line: &[u8], opts: &DeserializeOptions) -> Result<FonCollection, FonError> {
     std::str::from_utf8(line).map_err(|_| FonError::Parse("Invalid UTF-8 in input".into()))?;
     let line: &[u8] = strip_line_end(line);
     if memchr2(b'\n', b'\r', line).is_some() {
@@ -278,7 +280,7 @@ fn line_number(content: &[u8], offset: usize) -> usize {
 }
 
 
-fn at_line(error: FonError, line: usize) -> FonError {
+pub(crate) fn at_line(error: FonError, line: usize) -> FonError {
     match error {
         FonError::Parse(message) => FonError::Parse(format!("line {line}: {message}")),
         other => other,

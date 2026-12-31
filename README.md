@@ -243,6 +243,59 @@ returns an independent record. An absent ID returns `Ok(None)`. Errors in other
 rows are deferred until those rows are read. Keep the file unchanged while it is
 open and reopen the index after a save, checkout or merge.
 
+### Choosing which records to load
+
+Index a field that identifies a group of records, such as a drawing's
+`canvasId`. The library treats the field like any other scalar key.
+The application decides what to load and when.
+
+```rust
+use std::io::Cursor;
+
+use fon::{DeserializeOptions, FonCollection, IndexedFile};
+
+
+let source: &[u8] = b"canvasId=i:1,x=i:10\ncanvasId=i:37,x=i:100\ncanvasId=i:37,x=i:200\n";
+let opts: DeserializeOptions = DeserializeOptions::default();
+let mut drawing: IndexedFile<Cursor<&[u8]>> =
+    IndexedFile::from_reader(Cursor::new(source), &["canvasId"], &opts)?;
+
+let shapes: Vec<(u64, FonCollection)> = drawing.select("SELECT * WHERE canvasId = 37", 0)?;
+assert_eq!(shapes.len(), 2);
+assert_eq!(shapes[0].0, 1);
+```
+
+- Pass any `Read + Seek` source, including a borrowed reader, or use
+  `IndexedFile::open_with_indexes(path, &["canvasId", "layer"], &opts)`.
+  The initial scan reads all bytes once and collects only the requested
+  scalar keys and row offsets. Each indexed scalar adds one ID per match
+  and storage for the distinct keys. No cache or sidecar is written.
+- For best locality, put the group key before large payloads and store
+  records from each group together. This lets the scanner discard large
+  continuations after finding the keys. A key after a long payload may
+  require buffering the entire line during indexing.
+- Equality and `IN` on indexed top-level fields narrow the candidate IDs.
+  Consecutive candidate rows share bounded reads. An unindexed filter can
+  scan every record. A query reads whole candidate lines but parses only
+  the required values. Unrequested images are not decoded. Use a full
+  parse when every value must be validated.
+- `IndexedFile::select` returns owned pairs of original ID and projection
+  in query order. Missing fields are omitted. A path like `meta.x` becomes
+  a literal key named `meta.x` in the projection. Use `SELECT *` for the
+  original structure. The result holds all matches in memory, and sorting
+  can materialize all matches before a limit is applied.
+- For direct access without a query string, use
+  `drawing.index().lookup("canvasId", &FonValue::Int(37))` to borrow
+  matching IDs and `drawing.index().byte_range(id)` for the source range.
+  `drawing.get(id)` reads a single record.
+- `drawing.into_parts()` returns the reader and the in-memory `RecordIndex`.
+  `IndexedFile::from_index(reader, index, &opts)` reuses it without scanning.
+  It checks length only. The caller must guarantee identical content, including
+  line endings, or rebuild the index.
+- `drawing.create_index("layer")` and `drawing.execute("CREATE INDEX ON layer")`
+  add an index with another scan. Give all known keys at open time to avoid
+  extra passes. The source remains read-only. Use an owned `FonDump` for edits.
+
 ### Single-dump queries
 
 ```rust
@@ -263,33 +316,46 @@ drawing.execute("DELETE WHERE kind = 'guide' AND visible = false", 0)?;
 ```
 
 ```text
-SELECT * | field [, field ...] [FROM dump] [WHERE condition] [LIMIT n]
-UPDATE [dump] SET field = literal WHERE condition [LIMIT n]
-UPDATE [dump] SET field = field (+ | - | * | /) number WHERE condition [LIMIT n]
+SELECT (* | field [, field ...]) [FROM dump] [WHERE condition] [ORDER BY field [ASC | DESC]] [LIMIT n]
+UPDATE [dump] SET assignment [, assignment ...] WHERE condition [LIMIT n]
+assignment = field = literal | field = field (+ | - | * | /) number
 DELETE [FROM dump] WHERE condition [LIMIT n]
+```
+
+```sql
+SELECT x, width WHERE kind IN ('path', 'circle') AND width BETWEEN 5 AND 40 ORDER BY z DESC LIMIT 100
+SELECT name WHERE EXISTS(image)
+UPDATE SET x = x + 10, y = y - 5 WHERE layer = 3
 ```
 
 - Keywords ignore case. Field names are case-sensitive and use letters, digits
   and underscores, starting with a letter or underscore. Use paths like
   `bounds.x` in projections and filters. A trailing semicolon is optional.
 - Compare a field with a literal using `=`, `!=`, `<>`, `<`, `<=`, `>` or `>=`.
-  `AND` binds before `OR`. Parentheses can nest up to 32 levels.
+  `IN` accepts a nonempty list of literals. `BETWEEN` includes both boundaries.
+  `EXISTS(path)` checks the presence of any value. `AND` binds before `OR`.
+  Parentheses can nest up to 32 levels.
 - Literals include integers, finite decimal or exponential numbers, `true`,
   `false`, single-quoted strings with doubled quotes (`'Bob''s path'`) and
   double-quoted FON strings. Numeric widths can differ. Integer comparisons
   preserve all 64 bits. Missing fields, incompatible types, NaN and non-scalar
   fields never satisfy a comparison, including `!=`.
-- Matches follow ascending record ID. `LIMIT` applies after filtering.
+- Matches follow ascending record ID unless ordered by a field. `ORDER BY`
+  uses ascending order by default, with record ID breaking ties. Booleans,
+  numbers and strings sort in that order for ascending queries. Missing,
+  non-scalar and NaN values always sort last. `LIMIT` applies after ordering.
   `rows()` borrows the stored values, including images and arrays. Missing
   projected values appear as `None` in `row.fields()`. Use `into_ids()` to
   release the dump borrow before editing. A record's ID is separate from
   any field named `id`.
-- To reuse a query, call `Select::parse(text)?` and then `query.run(&drawing, 0)`.
+- To reuse a query, call `Select::parse(text)?` and then `query.run(&drawing, 0)`
+  for an in-memory dump or `file.run_select(&query, 0)?` for an indexed source.
   `query.matches(&record)` evaluates just the predicate on one record, including
   records loaded with `IndexedFile`. Large, unrestricted scans run in parallel.
   A positive second argument limits worker threads.
-- Edits require `WHERE` and return the matched count. Each update targets one
-  existing top-level scalar and keeps its type. Integer arithmetic requires
+- Edits require `WHERE` and return the matched count. Assignments target
+  distinct existing top-level scalars and keep their types. Each expression
+  uses its own original field value. Integer arithmetic requires
   integer operands and divides toward zero. A missing target, incompatible type,
   overflow, non-finite result or division by zero aborts the whole edit.
   Call `serialize_to_file` separately to save.
@@ -409,3 +475,7 @@ for vector and mixed files, or append `layers` after the arguments to interleave
 shapes and image records. The two numbers set the approximate size in MiB and
 sample count. The benchmark reports median full open, index plus first record,
 and in-memory selection times separately.
+
+Run `cargo run --release --example first_canvas -- 20 5` to measure building
+an index and selecting one of 50 groups from a caller-owned memory buffer.
+The arguments set MiB per group and sample count. This example does no file I/O.

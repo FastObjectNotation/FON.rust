@@ -7,9 +7,12 @@ use std::sync::Arc;
 use crate::{FonCollection, FonDump, FonError, FonValue};
 
 mod edit;
+mod file;
+mod index;
 mod parser;
 mod scalar;
 
+pub(crate) use index::FieldIndexes;
 use parser::Parser;
 use scalar::Literal;
 
@@ -43,12 +46,22 @@ pub struct Row<'a> {
 #[derive(Debug)]
 struct Filter {
     condition: Option<Condition>,
+    order: Option<Order>,
     limit: Option<usize>,
 }
 
 
 #[derive(Debug)]
+struct Order {
+    path: String,
+    descending: bool,
+}
+
+
+#[derive(Debug)]
 enum Condition {
+    Exists(String),
+    In(String, Vec<Literal>),
     Test(String, Comparison, Literal),
     All(Vec<Condition>),
     Any(Vec<Condition>),
@@ -157,7 +170,20 @@ impl Filter {
 
 
     fn ids(&self, dump: &FonDump, threads: i32) -> Vec<u64> {
-        dump.matching_ids(|record| self.matches(record), self.limit, threads)
+        let Some(order) = &self.order else {
+            return dump.matching_ids(|record| self.matches(record), self.limit, threads);
+        };
+        if self.limit == Some(0) {
+            return Vec::new();
+        }
+        let mut ids: Vec<u64> = dump.matching_ids(|record| self.matches(record), None, threads);
+        ids.sort_by(|a, b| {
+            let left: Option<&FonValue> = dump.get(*a).and_then(|row| lookup(row, &order.path));
+            let right: Option<&FonValue> = dump.get(*b).and_then(|row| lookup(row, &order.path));
+            scalar::sort_values(left, right, order.descending)
+        });
+        ids.truncate(self.limit.unwrap_or(usize::MAX));
+        ids
     }
 }
 
@@ -165,6 +191,10 @@ impl Filter {
 impl Condition {
     fn matches(&self, record: &FonCollection) -> bool {
         match self {
+            Self::Exists(path) => lookup(record, path).is_some(),
+            Self::In(path, values) => lookup(record, path).is_some_and(|field| {
+                values.iter().any(|value| value.compare(field) == Some(Ordering::Equal))
+            }),
             Self::All(terms) => terms.iter().all(|term| term.matches(record)),
             Self::Any(terms) => terms.iter().any(|term| term.matches(record)),
             Self::Test(path, op, literal) => {

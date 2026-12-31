@@ -35,8 +35,9 @@ pub(super) fn read_dump(path: &Path, threads: i32, opts: &DeserializeOptions) ->
                 input = strip_bom(input);
             }
             // Both operations share the caller's worker budget, even with one worker.
+            let first_id: usize = records.len();
             let (parsed, read) = rayon::join(
-                || parse_batch(input, opts, &mut records),
+                || parse_batch(input, opts, &mut records, first_id),
                 || read_window(&mut file, &mut next)
             );
             parsed?;

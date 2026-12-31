@@ -156,9 +156,8 @@ fn decode_unicode_escape(hex: &[u8]) -> Option<char> {
 }
 
 
-// Parse the quoted string that starts at `data[0]`. Returns the text and the number
-// of bytes consumed, up to and including the closing quote.
-pub(super) fn parse_string(data: &[u8]) -> Result<(String, usize), FonError> {
+// Find the closing quote and report whether any escapes need decoding.
+pub(super) fn string_end(data: &[u8]) -> Result<(usize, bool), FonError> {
     if data.first() != Some(&b'"') {
         return Err(FonError::Parse("String must start with '\"'".into()));
     }
@@ -181,6 +180,12 @@ pub(super) fn parse_string(data: &[u8]) -> Result<(String, usize), FonError> {
         }
     }
 
+    Ok((end_quote, has_escape))
+}
+
+
+pub(super) fn parse_string(data: &[u8]) -> Result<(String, usize), FonError> {
+    let (end_quote, has_escape): (usize, bool) = string_end(data)?;
     let content = &data[1..end_quote];
     let consumed: usize = end_quote + 1;
 

@@ -1,9 +1,9 @@
 //! Recursive descent over a single statement. AND binds more tightly than OR.
 //! Runs of AND/OR are flat, so only explicit parentheses cost stack depth.
 
-use super::edit::Edit;
+use super::edit::{Assignment, Edit};
 use super::scalar::{Literal, Number};
-use super::{Comparison, Condition, Filter, Select};
+use super::{Comparison, Condition, Filter, Order, Select};
 use crate::deserialize::parse_quoted;
 use crate::FonError;
 
@@ -47,11 +47,32 @@ impl<'a> Parser<'a> {
     }
 
 
+    pub(super) fn create_index(mut self) -> Result<&'a str, FonError> {
+        self.require("CREATE")?;
+        self.require("INDEX")?;
+        self.require("ON")?;
+        let field: &str = self.identifier()?;
+        self.finish()?;
+        Ok(field)
+    }
+
+
     pub(super) fn edit(mut self) -> Result<(Edit, Filter), FonError> {
         let edit: Edit = if self.keyword("UPDATE") {
             self.keyword("dump");
             self.require("SET")?;
-            self.update()?
+            let mut assignments: Vec<Assignment> = Vec::new();
+            loop {
+                let assignment: Assignment = self.update()?;
+                if assignments.iter().any(|other| other.field == assignment.field) {
+                    return Err(self.error("a distinct update target"));
+                }
+                assignments.push(assignment);
+                if !self.take(",") {
+                    break;
+                }
+            }
+            Edit::Update(assignments)
         } else {
             self.require("DELETE")?;
             if self.keyword("FROM") {
@@ -63,7 +84,7 @@ impl<'a> Parser<'a> {
     }
 
 
-    fn update(&mut self) -> Result<Edit, FonError> {
+    fn update(&mut self) -> Result<Assignment, FonError> {
         let field: String = self.identifier()?.to_owned();
         if !self.take("=") {
             return Err(self.error("'='"));
@@ -83,7 +104,7 @@ impl<'a> Parser<'a> {
         if operator.is_some() && !matches!(literal, Literal::Number(_)) {
             return Err(self.error("a numeric operand"));
         }
-        Ok(Edit::Update { field, operator, literal })
+        Ok(Assignment { field, operator, literal })
     }
 
 
@@ -95,6 +116,17 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let order: Option<Order> = if !required && self.keyword("ORDER") {
+            self.require("BY")?;
+            let path: String = self.path()?;
+            let descending: bool = self.keyword("DESC");
+            if !descending {
+                self.keyword("ASC");
+            }
+            Some(Order { path, descending })
+        } else {
+            None
+        };
         let limit: Option<usize> = if self.keyword("LIMIT") {
             self.trim();
             let digits: &str = self.digits();
@@ -102,12 +134,18 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.finish()?;
+        Ok(Filter { condition, order, limit })
+    }
+
+
+    fn finish(&mut self) -> Result<(), FonError> {
         self.take(";");
         self.trim();
         if !self.rest.is_empty() {
             return Err(self.error("end of statement"));
         }
-        Ok(Filter { condition, limit })
+        Ok(())
     }
 
 
@@ -149,6 +187,35 @@ impl<'a> Parser<'a> {
             return Ok(condition);
         }
         let path: String = self.path()?;
+        if path.eq_ignore_ascii_case("EXISTS") && self.take("(") {
+            let field: String = self.path()?;
+            if !self.take(")") {
+                return Err(self.error("')'"));
+            }
+            return Ok(Condition::Exists(field));
+        }
+        if self.keyword("IN") {
+            if !self.take("(") {
+                return Err(self.error("'('"));
+            }
+            let mut values: Vec<Literal> = vec![self.literal()?];
+            while self.take(",") {
+                values.push(self.literal()?);
+            }
+            if !self.take(")") {
+                return Err(self.error("')'"));
+            }
+            return Ok(Condition::In(path, values));
+        }
+        if self.keyword("BETWEEN") {
+            let low: Literal = self.literal()?;
+            self.require("AND")?;
+            let high: Literal = self.literal()?;
+            return Ok(Condition::All(vec![
+                Condition::Test(path.clone(), Comparison::AtLeast, low),
+                Condition::Test(path, Comparison::AtMost, high),
+            ]));
+        }
         let op: Comparison = if self.take("=") {
             Comparison::Equal
         } else if self.take("<>") || self.take("!=") {
@@ -246,7 +313,12 @@ impl<'a> Parser<'a> {
 
     fn path(&mut self) -> Result<String, FonError> {
         let mut name: String = self.identifier()?.to_owned();
+        let mut depth: i32 = 0;
         while self.take(".") {
+            depth += 1;
+            if depth > crate::MAX_NESTING_DEPTH {
+                return Err(self.error("a shorter field path"));
+            }
             name.push('.');
             name.push_str(self.identifier()?);
         }

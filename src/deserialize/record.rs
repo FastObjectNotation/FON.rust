@@ -100,7 +100,7 @@ fn is_repeated(collection: &FonCollection, seen: &mut Option<HashSet<usize>>, ke
 
 // Parse one value at the start of `data`. Returns the value and its length; the
 // separator that follows is left for the caller.
-fn parse_value<'a>(
+pub(super) fn parse_value<'a>(
     data: &'a [u8],
     type_char: u8,
     depth: i32,
@@ -162,9 +162,13 @@ fn parse_value<'a>(
     }
 
     let consumed: usize = token_end(data);
-    let token = &data[..consumed];
+    Ok((parse_primitive(&data[..consumed], type_char)?, consumed))
+}
 
-    let value = match type_char {
+
+// A numeric or boolean token with a known end, already validated as UTF-8.
+pub(super) fn parse_primitive(token: &[u8], type_char: u8) -> Result<FonValue, FonError> {
+    let value: FonValue = match type_char {
         TYPE_BYTE => FonValue::Byte(parse_num::<u8>(token)?),
         TYPE_SHORT => FonValue::Short(parse_num::<i16>(token)?),
         TYPE_INT => FonValue::Int(parse_num::<i32>(token)?),
@@ -177,7 +181,7 @@ fn parse_value<'a>(
         _ => return Err(FonError::Parse("Unknown type".into())),
     };
 
-    Ok((value, consumed))
+    Ok(value)
 }
 
 

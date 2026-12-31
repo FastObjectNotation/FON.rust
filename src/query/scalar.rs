@@ -48,7 +48,7 @@ impl Literal {
 
 
 impl Number {
-    fn read(value: &FonValue) -> Option<Self> {
+    pub(super) fn read(value: &FonValue) -> Option<Self> {
         match value {
             FonValue::Byte(v) => Some(Self::Int(i128::from(*v))),
             FonValue::Short(v) => Some(Self::Int(i128::from(*v))),
@@ -138,4 +138,36 @@ fn compare_mixed(integer: i128, float: f64) -> Option<Ordering> {
         return 0.0f64.partial_cmp(&float.fract());
     }
     Some(order)
+}
+
+
+// Keep a total order even when a column mixes scalar types. Missing, compound
+// and NaN values form one group at the end in both directions.
+pub(super) fn sort_values(left: Option<&FonValue>, right: Option<&FonValue>, descending: bool) -> Ordering {
+    fn rank(value: Option<&FonValue>) -> u8 {
+        match value {
+            Some(FonValue::Bool(_)) => 1,
+            Some(FonValue::String(_)) => 3,
+            Some(v) if Number::read(v).is_some_and(|n| !n.float().is_nan()) => 2,
+            _ => 4,
+        }
+    }
+
+    let a: u8 = rank(left);
+    let b: u8 = rank(right);
+    if a == 4 || b == 4 {
+        return a.cmp(&b);
+    }
+    let order: Ordering = match (left, right) {
+        (Some(FonValue::String(x)), Some(FonValue::String(y))) => x.cmp(y),
+        (Some(FonValue::Bool(x)), Some(FonValue::Bool(y))) => x.cmp(y),
+        (Some(x), Some(y)) if a == 2 && b == 2 => {
+            Number::read(x).unwrap().compare(Number::read(y).unwrap()).unwrap()
+        }
+        _ => a.cmp(&b),
+    };
+    if descending {
+        return order.reverse();
+    }
+    order
 }

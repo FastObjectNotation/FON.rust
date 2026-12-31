@@ -164,12 +164,13 @@ impl FonCollection {
     /// Remove a field. Returns `false` if the key was absent. Removes the first match only
     /// (keys are expected unique; `add_field`/`set` maintain that).
     pub fn remove_field(&mut self, key: &str) -> bool {
-        if let Some(pos) = self.data.iter().position(|(k, _)| k.as_ref() == key) {
-            self.data.remove(pos);
-            true
-        } else {
-            false
-        }
+        self.take_field(key).is_some()
+    }
+
+
+    pub(crate) fn take_field(&mut self, key: &str) -> Option<FonValue> {
+        let pos: usize = self.data.iter().position(|(k, _)| k.as_ref() == key)?;
+        Some(self.data.remove(pos).1)
     }
 
 
