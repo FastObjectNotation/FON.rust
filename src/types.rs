@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use crate::error::FonError;
+use crate::pool;
 use crate::raw_data::RawData;
 
 
@@ -530,6 +533,54 @@ impl FonDump {
             }
             _ => false,
         }
+    }
+
+
+    // Dense and Slab are in document order, so a LIMIT can stop the scan early.
+    // Sparse needs a sort only for the matching IDs, not for the entire store.
+    pub(crate) fn matching_ids(
+        &self,
+        matches: impl Fn(&FonCollection) -> bool + Sync,
+        limit: Option<usize>,
+        threads: i32
+    ) -> Vec<u64> {
+        if limit == Some(0) {
+            return Vec::new();
+        }
+        let sparse: bool = matches!(self.store, FonDumpStore::Sparse { .. });
+        let take: usize = limit.unwrap_or(usize::MAX);
+        let mut ids: Vec<u64> = if threads == 1 || self.len() < 4096 || (limit.is_some() && !sparse) {
+            let stop: usize = if sparse {
+                usize::MAX
+            } else {
+                take
+            };
+            self.iter()
+                .filter_map(|(id, row)| matches(row).then_some(id))
+                .take(stop)
+                .collect()
+        } else {
+            let live = |slot: &Slot| slot.value.as_deref().is_some_and(&matches);
+            pool::run(threads, || match &self.store {
+                FonDumpStore::Dense(rows) => rows.par_iter().enumerate()
+                    .filter_map(|(id, row)| matches(row).then_some(id as u64))
+                    .collect(),
+                FonDumpStore::Slab { slots, .. } => slots.par_iter().enumerate()
+                    .filter_map(|(id, slot)| live(slot).then_some(id as u64))
+                    .collect(),
+                FonDumpStore::Sparse { map, .. } => map.par_iter()
+                    .filter_map(|(id, slot)| live(slot).then_some(*id))
+                    .collect(),
+            })
+        };
+        if sparse {
+            if take < ids.len() {
+                ids.select_nth_unstable(take);
+                ids.truncate(take);
+            }
+            ids.sort_unstable();
+        }
+        ids
     }
 }
 

@@ -145,6 +145,12 @@ fn strip_bom(content: &[u8]) -> &[u8] {
 }
 
 
+// Keep the byte parser's UTF-8 precondition enforced for callers outside this module.
+pub(crate) fn parse_quoted(text: &str) -> Result<(String, usize), FonError> {
+    scalar::parse_string(text.as_bytes())
+}
+
+
 fn strip_line_end(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r\n")
         .or_else(|| line.strip_suffix(b"\n"))

@@ -5,6 +5,7 @@
 
 pub mod deserialize;
 pub mod error;
+pub mod query;
 pub mod raw_data;
 pub mod serialize;
 pub mod types;
@@ -17,6 +18,7 @@ pub use deserialize::{
     MAX_NESTING_DEPTH,
 };
 pub use error::FonError;
+pub use query::{Row, Select, Selection};
 pub use raw_data::RawData;
 pub use serialize::{
     serialize_dump_lines, serialize_dump_to_string, serialize_to_file, serialize_to_string,
