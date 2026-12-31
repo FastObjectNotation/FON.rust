@@ -159,14 +159,13 @@ pub(crate) fn write_z85(data: &[u8], out: &mut String) {
     out.reserve(data.len().div_ceil(4) * 5 + usize::from(padding > 0));
     let mut buffer: Vec<u8> = vec![0; data.len().min(BLOCK).div_ceil(4) * 5];
     for block in data.chunks(BLOCK) {
-        let mut words: std::slice::ChunksExact<'_, u8> = block.chunks_exact(4);
+        let (words, tail): (&[[u8; 4]], &[u8]) = block.as_chunks::<4>();
         let mut offset: usize = 0;
-        for word in &mut words {
-            let value: u32 = u32::from_be_bytes(word.try_into().unwrap());
+        for &word in words {
+            let value: u32 = u32::from_be_bytes(word);
             encode_word(value, &mut buffer[offset..offset + 5]);
             offset += 5;
         }
-        let tail: &[u8] = words.remainder();
         if !tail.is_empty() {
             let mut word: [u8; 4] = [0; 4];
             word[..tail.len()].copy_from_slice(tail);
