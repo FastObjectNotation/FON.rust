@@ -44,6 +44,10 @@ fn main() -> Result<(), FonError> {
 - `IndexedFile` scans the source once and keeps offsets and optional field
   indexes in memory. Read individual records or select the fields you need.
   The library creates no index files.
+- [`LazyFile`](https://github.com/FastObjectNotation/FON.rust/blob/master/guide/queries.md#defer-individual-fields)
+  scans the file once and leaves selected fields on disk. Choose them by name,
+  type or encoded size. Load values on demand, release them, or save edits
+  while copying unchanged fields directly from the source.
 
 ## Documentation
 

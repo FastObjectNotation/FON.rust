@@ -115,9 +115,36 @@ Functions:
 Other public types: `FonValue` (the value enum; `type_char()` returns its
 code), `RawData` (`from_bytes`, `from_encoded`, `data`, `encoded`, `pack`,
 `unpack`), `DeserializeOptions` (`max_depth`, `unpack_raw`), and `FonError`
-with the variants `Parse`, `Write`, `InvalidArgument` and `Io` (a file that
-could not be read), each carrying a message. A parse error from a dump starts
+with general variants `Parse`, `Write`, `InvalidArgument` and `Io`, plus the
+source and field errors below. Each carries a message. A dump parse error starts
 with the line number, for example `line 12: Failed to parse number: 'x'`.
+
+### Deferred fields
+
+[`LazyFile` examples](queries.md#defer-individual-fields) cover file-backed
+editing and staged loading. The format and the full-dump API are unchanged.
+
+| Operation | Behavior |
+| --- | --- |
+| `LazyFile::open(path, &options, defer)` | Scans the entire file. A true predicate defers one top-level value. |
+| `LazyFile::from_reader(reader, &options, defer)` | Accepts a caller-owned `Read + Seek` source. |
+| `fields(id)` | Returns original names, type codes, array flags, byte ranges and edit flags. |
+| `loaded(id)` / `get(id, key)` | Reads resident values without I/O. A deferred key returns `NotLoaded`. |
+| `load(id, key)` / `unload(id, key)` | Reads a value by range or releases a clean value. |
+| `preload(include, threads)` | Decodes selected outstanding fields in batches and returns the count loaded. |
+| `set(id, key, value)` | Replaces an existing value without loading the old one. |
+| `verify()` | Checks the entire source against the checksum recorded at open. |
+| `write_to(&mut output)` / `save_new(path)` | Streams all records with edits. The path must be new. Discard partial output on failure. |
+
+Keep the source immutable. A missing path reports `SourceUnavailable`, changed
+source bytes report `SourceModified` and I/O failures report `ReadFailed`.
+Invalid deferred values can report `DataCorrupted` when decoded. Enable
+`unpack_raw` to validate Z85 during decoding. Large `RawData` clones share
+storage until conversion. Arrays and objects load as whole fields.
+
+`IndexedFile::from_index` verifies length and checksum before reusing a
+detached index. A checksum mismatch reports `IndexInvalidated`. Use
+`from_trusted_index` only for a snapshot already verified by the caller.
 
 ## Build and test
 
