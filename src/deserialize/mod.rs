@@ -17,12 +17,14 @@ use crate::types::{validate_key, FonCollection, FonDump};
 
 mod file;
 mod index;
+mod lazy;
 mod project;
 mod record;
 mod scalar;
 mod scan;
 
 pub use index::{IndexedFile, RecordIndex};
+pub use lazy::{FieldInfo, LazyFile};
 pub(crate) use project::{Fields, ReadMode};
 use record::parse_collection_body;
 

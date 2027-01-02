@@ -70,12 +70,55 @@ assert_eq!(matches[0].0, 1);
   matching IDs and `records.index().byte_range(id)` for the source range.
   `records.get(id)` reads a single record.
 - `records.into_parts()` returns the reader and the in-memory `RecordIndex`.
-  `IndexedFile::from_index(reader, index, &opts)` reuses it without scanning.
-  It checks length only. The caller must guarantee identical content, including
-  line endings, or rebuild the index.
+  `IndexedFile::from_index(reader, index, &opts)` checks the length and reads
+  the source to compare an XXH3 checksum before reusing it. For an immutable
+  snapshot already verified by the caller, `from_trusted_index` checks length
+  only and avoids the content pass. Include the original line endings and BOM.
 - `records.create_index("category")` and `records.execute("CREATE INDEX ON category")`
   add an index with another scan. Give all known keys at open time to avoid
   extra passes. The source remains read-only. Use an owned `FonDump` for edits.
+
+## Defer individual fields
+
+`LazyFile` scans one seekable source and stores the ranges of top-level values.
+Returning true from the opening predicate leaves that value on the source.
+Nested objects and arrays are loaded as a unit. A first scan still reads every
+byte. The scanner uses a 1 MiB buffer and retains up to 64 KiB of a token for
+immediate parsing. Larger eager values are read back by range.
+
+```rust
+use std::path::Path;
+
+use fon::{DeserializeOptions, FonValue, LazyFile};
+
+
+let opts: DeserializeOptions = DeserializeOptions { unpack_raw: true, ..Default::default() };
+let mut file: LazyFile = LazyFile::open(Path::new("records.fon"), &opts, |field| {
+    field.kind == b'r' || field.key.as_ref() == "history" || field.size() > 1_048_576
+})?;
+let first = file.loaded(0)?;
+let count: usize = file.preload(|field| field.size() <= 65_536, 0)?;
+let value: &FonValue = file.load(0, "payload")?;
+file.unload(0, "payload")?;
+file.set(0, "score", FonValue::Int(42))?;
+file.save_new(Path::new("updated.fon"))?;
+```
+
+Use `fields(id)` for the original names, type codes and byte ranges. Sizes
+include quotes and brackets, measured in encoded bytes. `get` performs no I/O
+and reports `NotLoaded` for a deferred key. `loaded` exposes only resident
+values. Load failures leave earlier successful batches usable. Unloading
+rejects edited values. Schedule preload calls on the application's executor
+and serialize access to the same document. The library creates no cache files.
+
+Use `write_to` or `save_new` for a complete result. Untouched bytes, including
+unknown deferred payload contents, pass through unchanged. Only existing
+top-level values can be replaced. Keep the original immutable and discard
+partial stream output on failure. The application publishes the new version.
+File-backed reads check path metadata, length and the requested token checksum.
+`verify` and saving check all source bytes, including skipped fields. XXH3
+detects accidental changes and does not authenticate untrusted data. Syntax
+and RAW decoding errors in deferred values can surface on first access.
 
 ## Single-dump queries
 

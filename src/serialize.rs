@@ -117,7 +117,7 @@ fn serialize_body(out: &mut String, collection: &FonCollection) {
 }
 
 
-fn serialize_value(out: &mut String, value: &FonValue) {
+pub(crate) fn serialize_value(out: &mut String, value: &FonValue) {
     match value {
         FonValue::Byte(v) => write!(out, "{}", v).unwrap(),
         FonValue::Short(v) => write!(out, "{}", v).unwrap(),

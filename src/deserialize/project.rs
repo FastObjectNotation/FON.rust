@@ -132,7 +132,7 @@ fn compound(kind: u8, token: &[u8]) -> bool {
 }
 
 
-fn decode(token: &[u8], kind: u8, opts: &DeserializeOptions, depth: i32) -> Result<FonValue, FonError> {
+pub(super) fn decode(token: &[u8], kind: u8, opts: &DeserializeOptions, depth: i32) -> Result<FonValue, FonError> {
     // parse_value assumes UTF-8. Only the exact validated slice is passed in.
     std::str::from_utf8(token).map_err(|_| FonError::Parse("Invalid UTF-8 in input".into()))?;
     if kind != b's' && !compound(kind, token) {

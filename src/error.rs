@@ -14,6 +14,12 @@ pub enum FonError {
     InvalidArgument(String),
     /// A file could not be opened or read.
     Io(String),
+    SourceUnavailable(String),
+    SourceModified(String),
+    IndexInvalidated(String),
+    DataCorrupted(String),
+    ReadFailed(String),
+    NotLoaded(String),
 }
 
 
@@ -24,6 +30,12 @@ impl fmt::Display for FonError {
             FonError::Write(m) => write!(f, "{}", m),
             FonError::InvalidArgument(m) => write!(f, "{}", m),
             FonError::Io(m) => write!(f, "{}", m),
+            FonError::SourceUnavailable(m) => write!(f, "source unavailable: {m}"),
+            FonError::SourceModified(m) => write!(f, "source modified: {m}"),
+            FonError::IndexInvalidated(m) => write!(f, "index invalidated: {m}"),
+            FonError::DataCorrupted(m) => write!(f, "data corrupted: {m}"),
+            FonError::ReadFailed(m) => write!(f, "read failed: {m}"),
+            FonError::NotLoaded(m) => write!(f, "not loaded: {m}"),
         }
     }
 }

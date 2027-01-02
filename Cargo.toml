@@ -17,6 +17,7 @@ path = "src/lib.rs"
 rayon = "1"
 memchr = "2"
 atoi = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 criterion = "0.5"

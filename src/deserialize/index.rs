@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use memchr::memchr2_iter;
+use xxhash_rust::xxh3::Xxh3;
 
 use super::project::index_fields;
 use super::{at_line, parse_line, DeserializeOptions};
@@ -15,6 +16,7 @@ use crate::{FonCollection, FonError, FonValue};
 /// The caller controls the lifetime of the index and its backing data.
 #[derive(Debug)]
 pub struct RecordIndex {
+    digest: u64,
     pub(crate) offsets: Vec<u64>,
     pub(crate) fields: FieldIndexes,
 }
@@ -31,6 +33,37 @@ pub struct IndexedFile<R = File> {
 
 
 impl RecordIndex {
+    /// Check the original byte sequence, including BOM and line endings.
+    pub fn verify(&self, reader: &mut (impl Read + Seek)) -> Result<(), FonError> {
+        self.check_length(reader)?;
+        reader.rewind().map_err(io_error)?;
+        let mut hash: Xxh3 = Xxh3::new();
+        let mut block: Vec<u8> = vec![0; 1 << 20];
+        loop {
+            let n: usize = match reader.read(&mut block) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io_error(e)),
+            };
+            hash.update(&block[..n]);
+        }
+        if self.digest != hash.digest() {
+            return Err(FonError::IndexInvalidated("source contents differ".into()));
+        }
+        Ok(())
+    }
+
+
+    fn check_length(&self, reader: &mut (impl Read + Seek)) -> Result<(), FonError> {
+        let length: u64 = reader.seek(SeekFrom::End(0)).map_err(io_error)?;
+        if self.offsets.last() != Some(&length) {
+            return Err(FonError::IndexInvalidated("source length differs".into()));
+        }
+        Ok(())
+    }
+
+
     pub fn len(&self) -> usize {
         self.offsets.len() - 1
     }
@@ -83,13 +116,16 @@ impl<R: Read + Seek> IndexedFile<R> {
     }
 
 
-    /// Reuse a caller-owned index. The caller must guarantee identical bytes.
-    /// A size mismatch is detected without reading the data.
+    /// Verify the byte content before reusing a caller-owned index.
     pub fn from_index(mut reader: R, index: RecordIndex, opts: &DeserializeOptions) -> Result<Self, FonError> {
-        let length: u64 = reader.seek(SeekFrom::End(0)).map_err(io_error)?;
-        if index.offsets.last() != Some(&length) {
-            return Err(FonError::InvalidArgument("Source length does not match the index".into()));
-        }
+        index.verify(&mut reader)?;
+        Self::from_trusted_index(reader, index, opts)
+    }
+
+
+    /// Skip the content pass only if the caller already guarantees identical source bytes.
+    pub fn from_trusted_index(mut reader: R, index: RecordIndex, opts: &DeserializeOptions) -> Result<Self, FonError> {
+        index.check_length(&mut reader)?;
         Ok(Self {
             reader,
             index,
@@ -125,7 +161,7 @@ impl<R: Read + Seek> IndexedFile<R> {
             return Ok(());
         }
         let additional: RecordIndex = scan(&mut self.reader, &[field], &self.opts)?;
-        if additional.offsets != self.index.offsets {
+        if additional.offsets != self.index.offsets || additional.digest != self.index.digest {
             return Err(FonError::InvalidArgument("Source changed during indexing".into()));
         }
         self.index.fields.extend(additional.fields);
@@ -176,6 +212,8 @@ fn scan(
         reader.rewind().map_err(io_error)?;
         0
     };
+    let mut hash: Xxh3 = Xxh3::new();
+    hash.update(&prefix[..base as usize]);
     let mut offsets: Vec<u64> = vec![base];
     let mut buffer: Vec<u8> = vec![0; 1 << 20];
     let mut previous_cr: bool = false;
@@ -188,6 +226,7 @@ fn scan(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(io_error(error)),
         };
+        hash.update(&buffer[..n]);
         let mut start: usize = 0;
         for i in memchr2_iter(b'\r', b'\n', &buffer[..n]) {
             let after_cr: bool = if i == 0 {
@@ -248,5 +287,5 @@ fn scan(
         }
         offsets.push(base);
     }
-    Ok(RecordIndex { offsets, fields })
+    Ok(RecordIndex { offsets, fields, digest: hash.digest() })
 }

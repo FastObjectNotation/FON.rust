@@ -23,6 +23,7 @@ pub use deserialize::{
     RecordIndex, MAX_NESTING_DEPTH,
 };
 pub use error::FonError;
+pub use deserialize::{FieldInfo, LazyFile};
 pub use query::{Row, Select, Selection};
 pub use raw_data::RawData;
 pub use serialize::{

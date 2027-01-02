@@ -74,7 +74,7 @@ fn one_of_fifty_canvases_reads_only_matching_byte_ranges_after_indexing() {
     let expected: Range<u64> = index.byte_range(7400).unwrap().start..index.byte_range(7599).unwrap().end;
     assert!(index.byte_range(u64::MAX).is_none());
     reader.reads.clear();
-    let mut selected: IndexedFile<Measured> = IndexedFile::from_index(reader, index, &opts).unwrap();
+    let mut selected: IndexedFile<Measured> = IndexedFile::from_trusted_index(reader, index, &opts).unwrap();
     let rows: Vec<(u64, FonCollection)> = selected.select("SELECT * WHERE canvasId = 37", 0).unwrap();
     assert_eq!(rows.len(), 200);
     assert_eq!(rows[0].0, 7400);
