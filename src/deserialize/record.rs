@@ -153,6 +153,15 @@ pub(super) fn parse_value<'a>(
     }
 
     if type_char == TYPE_RAW {
+        // Unescaped Z85 can be decoded directly from the input slice.
+        if opts.unpack_raw && data[0] == b'"' {
+            if let Some(n) = memchr::memchr2(b'"', b'\\', &data[1..]) {
+                if data[n + 1] == b'"' {
+                    let raw: RawData = RawData::decode(&data[1..n + 1])?;
+                    return Ok((FonValue::Raw(Box::new(raw)), n + 2));
+                }
+            }
+        }
         let (s, consumed) = parse_string(data)?;
         let mut raw = RawData::from_encoded(s);
         if opts.unpack_raw {

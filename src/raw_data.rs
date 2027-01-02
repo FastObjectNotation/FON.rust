@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::error::FonError;
 
 
@@ -16,81 +18,111 @@ const Z85_DECODE: [u8; 96] = [
 ];
 
 
+// Sharing an existing Vec or String keeps its allocation in place. Small values
+// stay inline to avoid an extra allocation for every small binary field.
+const SHARE_AT: usize = 64 * 1024;
+
+
+#[derive(Clone, Debug, PartialEq)]
+enum Storage {
+    Bytes(Vec<u8>),
+    Text(String),
+    SharedBytes(Arc<Vec<u8>>),
+    SharedText(Arc<String>),
+}
+
+
 /// A binary blob that is held either as bytes (unpacked) or as its Z85 text (packed)
 /// and converted on demand by `pack` and `unpack`. An empty blob is neither.
 ///
 /// Only the form that is currently held can be read: `data()` is empty while the value
 /// is packed and `encoded()` is empty while it is unpacked, so check `is_packed()` or
 /// call `unpack()` before reading bytes. Equality compares the held form, so a packed
-/// and an unpacked value with the same content are not equal.
+/// and an unpacked value with the same content are not equal. Large clones share
+/// immutable storage. Converting a clone never changes another copy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawData {
-    data: Vec<u8>,
-    encoded: String,
+    storage: Storage,
 }
 
 
 impl RawData {
     pub fn from_bytes(data: Vec<u8>) -> Self {
-        Self {
-            data,
-            encoded: String::new(),
-        }
+        let storage: Storage = if data.len() >= SHARE_AT {
+            Storage::SharedBytes(Arc::new(data))
+        } else {
+            Storage::Bytes(data)
+        };
+        Self { storage }
     }
 
 
     /// Wrap Z85 text without checking it. Text that is not valid Z85 is still written
     /// out as given and read back as given; it fails only in `unpack`.
     pub fn from_encoded(encoded: String) -> Self {
-        Self {
-            data: Vec::new(),
-            encoded,
-        }
+        let storage: Storage = if encoded.is_empty() {
+            Storage::Bytes(Vec::new())
+        } else if encoded.len() >= SHARE_AT {
+            Storage::SharedText(Arc::new(encoded))
+        } else {
+            Storage::Text(encoded)
+        };
+        Self { storage }
     }
 
 
     /// The bytes, or an empty slice while the value is packed.
     pub fn data(&self) -> &[u8] {
-        &self.data
+        match &self.storage {
+            Storage::Bytes(data) => data,
+            Storage::SharedBytes(data) => data,
+            _ => &[],
+        }
     }
 
 
     /// The Z85 text, or an empty string while the value is unpacked.
     pub fn encoded(&self) -> &str {
-        &self.encoded
+        match &self.storage {
+            Storage::Text(text) => text,
+            Storage::SharedText(text) => text,
+            _ => "",
+        }
     }
 
 
     pub fn is_packed(&self) -> bool {
-        !self.encoded.is_empty()
+        !self.encoded().is_empty()
     }
 
 
     pub fn is_unpacked(&self) -> bool {
-        !self.data.is_empty()
+        !self.data().is_empty()
     }
 
 
     pub fn pack(&mut self) -> &mut Self {
-        if !self.encoded.is_empty() || self.data.is_empty() {
-            return self;
+        if self.is_unpacked() {
+            let mut text: String = String::new();
+            write_z85(self.data(), &mut text);
+            *self = Self::from_encoded(text);
         }
-
-        write_z85(&self.data, &mut self.encoded);
-        self.data = Vec::new();
         self
     }
 
 
     pub fn unpack(&mut self) -> Result<&mut Self, FonError> {
-        if !self.data.is_empty() || self.encoded.is_empty() {
-            return Ok(self);
+        if self.is_packed() {
+            *self = Self::decode(self.encoded().as_bytes())?;
         }
+        Ok(self)
+    }
 
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, FonError> {
         // `pack` writes whole 5-character groups plus, for padded input, one trailing
         // digit '1'..'3'. The length alone tells whether that digit is present: a full
         // group may itself end in '1'..'3'.
-        let bytes = self.encoded.as_bytes();
         let total: usize = bytes.len();
         let (len, padding): (usize, usize) = match total % 5 {
             0 => (total, 0),
@@ -143,9 +175,7 @@ impl RawData {
             i += 5;
         }
 
-        self.data = out;
-        self.encoded = String::new();
-        Ok(self)
+        Ok(Self::from_bytes(out))
     }
 }
 
@@ -190,16 +220,41 @@ fn encode_word(mut value: u32, digits: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::RawData;
+    use std::sync::Arc;
+
+    use super::{RawData, Storage};
 
 
     #[test]
     fn a_converted_asset_releases_its_previous_buffer() {
         let mut asset: RawData = RawData::from_bytes(vec![7; 1 << 20]);
+        let Storage::SharedBytes(bytes) = &asset.storage else {
+            panic!("expected shared binary storage");
+        };
+        let previous = Arc::downgrade(bytes);
         asset.pack();
-        assert_eq!(asset.data.capacity(), 0);
+        assert!(previous.upgrade().is_none());
+        let Storage::SharedText(text) = &asset.storage else {
+            panic!("expected shared text storage");
+        };
+        let packed = Arc::downgrade(text);
         asset.unpack().unwrap();
-        assert_eq!(asset.encoded.capacity(), 0);
+        assert!(packed.upgrade().is_none());
         assert!(asset.data().iter().all(|byte| *byte == 7));
+    }
+
+
+    #[test]
+    fn large_snapshots_share_bytes_and_convert_independently() {
+        let original: RawData = RawData::from_bytes(vec![42; 100_000]);
+        let mut copy: RawData = original.clone();
+        assert_eq!(copy.data().as_ptr(), original.data().as_ptr());
+        copy.pack();
+        let packed: RawData = copy.clone();
+        assert_eq!(packed.encoded().as_ptr(), copy.encoded().as_ptr());
+        copy.unpack().unwrap();
+        assert_eq!(copy, original);
+        assert!(packed.is_packed());
+        assert_eq!(RawData::from_encoded(String::new()), RawData::from_bytes(Vec::new()));
     }
 }
